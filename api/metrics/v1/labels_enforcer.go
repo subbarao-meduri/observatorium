@@ -73,10 +73,17 @@ func WithEnforceAuthorizationLabels() func(http.Handler) http.Handler {
 			}
 
 			e := injectproxy.NewPromQLEnforcer(false, lm...)
-			// If we cannot enforce, don't continue.
+
+			// Enforce both query and match[] parameters
+			// query param: used by instant/range query APIs
+			// match[] param: used by label_names/values APIs (cluster dropdowns)
 			if ok := enforceRequestQueryLabels(e, "query", w, r); !ok {
 				return
 			}
+			if ok := enforceRequestQueryLabels(e, "match[]", w, r); !ok {
+				return
+			}
+
 			next.ServeHTTP(w, r)
 		})
 	}
