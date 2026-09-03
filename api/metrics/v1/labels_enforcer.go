@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 
@@ -45,9 +46,23 @@ func WithEnforceTenancyOnQuery(tenantLabel, paramName string) func(http.Handler)
 	}
 }
 
-// WithEnforceAuthorizationLabels returns a middleware that ensures every query
-// has a set of labels returned by the OPA authorizer enforced.
+// WithEnforceAuthorizationLabels returns a middleware that enforces OPA label
+// matchers on the query parameter only. Use on WithQueryMiddleware chain
+// (instant/range queries). Does NOT enforce match[] — query endpoints don't
+// use match[] and the synthetic injection causes parse errors.
 func WithEnforceAuthorizationLabels() func(http.Handler) http.Handler {
+	return enforceAuthorizationLabelsMiddleware(false)
+}
+
+// WithEnforceAuthorizationLabelsWithMatch returns a middleware that enforces
+// OPA label matchers on both query and match[] parameters. Use on
+// WithReadMiddleware chain (label/series APIs) where match[] is the primary
+// filtering mechanism and must be injected even when absent.
+func WithEnforceAuthorizationLabelsWithMatch() func(http.Handler) http.Handler {
+	return enforceAuthorizationLabelsMiddleware(true)
+}
+
+func enforceAuthorizationLabelsMiddleware(enforceMatch bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			data, ok := authorization.GetData(r.Context())
@@ -57,9 +72,8 @@ func WithEnforceAuthorizationLabels() func(http.Handler) http.Handler {
 				return
 			}
 
-			// Early pass to the next if no authz
-			// label enforcement configured.
-			if data == "" {
+			// Early pass if no authz label enforcement configured.
+			if data == "" || data == "[]" {
 				next.ServeHTTP(w, r)
 
 				return
@@ -72,16 +86,21 @@ func WithEnforceAuthorizationLabels() func(http.Handler) http.Handler {
 				return
 			}
 
+			if len(lm) == 0 {
+				next.ServeHTTP(w, r)
+
+				return
+			}
+
 			e := injectproxy.NewPromQLEnforcer(false, lm...)
 
-			// Enforce both query and match[] parameters
-			// query param: used by instant/range query APIs
-			// match[] param: used by label_names/values APIs (cluster dropdowns)
 			if ok := enforceRequestQueryLabels(e, "query", w, r); !ok {
 				return
 			}
-			if ok := enforceRequestQueryLabels(e, "match[]", w, r); !ok {
-				return
+			if enforceMatch {
+				if ok := enforceRequestQueryLabels(e, "match[]", w, r); !ok {
+					return
+				}
 			}
 
 			next.ServeHTTP(w, r)
@@ -162,6 +181,7 @@ func enforceQueryValues(e *injectproxy.PromQLEnforcer, paramName string, request
 		if err := e.EnforceNode(expr); err != nil {
 			return "", true, fmt.Errorf("enforce node error: %w", err)
 		}
+		rewriteClusterForACMMetric(expr)
 		matchers[i] = expr.String()
 	}
 	return requestParams.Encode(), true, nil
@@ -173,4 +193,75 @@ func matchersToString(ms ...*labels.Matcher) string {
 		el = append(el, m.String())
 	}
 	return fmt.Sprintf("{%v}", strings.Join(el, ","))
+}
+
+const (
+	acmManagedClusterLabelsMetric = "acm_managed_cluster_labels"
+	defaultACMLabelsHubNamespace  = "multicluster-engine"
+	acmLabelsHubNamespaceEnvVar   = "ACM_MANAGED_CLUSTER_LABELS_NAMESPACE"
+)
+
+// acmLabelsHubNamespace is the namespace acm_managed_cluster_labels is scraped
+// into on the hub. Configurable at install time; defaults to multicluster-engine.
+var acmLabelsHubNamespace = func() string {
+	if v := os.Getenv(acmLabelsHubNamespaceEnvVar); v != "" {
+		return v
+	}
+	return defaultACMLabelsHubNamespace
+}()
+
+// rewriteClusterForACMMetric walks the AST and fixes up matchers on
+// acm_managed_cluster_labels selectors. This metric is scraped on the hub, so
+// its "cluster" label is always the hub identity and its "namespace" label is
+// always the hub namespace. RBAC injects the user's spoke cluster/namespace
+// matchers, which would filter the metric out entirely; we rewrite them here:
+//   - "cluster" -> "name" (managed cluster identity lives in the name label)
+//   - injected "namespace" -> the hub namespace (so the cluster dropdown still
+//     resolves while every OTHER metric keeps the user's real namespace scope).
+func rewriteClusterForACMMetric(node parser.Node) {
+	switch n := node.(type) {
+	case *parser.VectorSelector:
+		if n.Name == acmManagedClusterLabelsMetric {
+			rewriteACMMatchers(n)
+		}
+	case *parser.MatrixSelector:
+		if vs, ok := n.VectorSelector.(*parser.VectorSelector); ok {
+			if vs.Name == acmManagedClusterLabelsMetric {
+				rewriteACMMatchers(vs)
+			}
+		}
+	case *parser.AggregateExpr:
+		rewriteClusterForACMMetric(n.Expr)
+	case *parser.BinaryExpr:
+		rewriteClusterForACMMetric(n.LHS)
+		rewriteClusterForACMMetric(n.RHS)
+	case *parser.Call:
+		for _, arg := range n.Args {
+			rewriteClusterForACMMetric(arg)
+		}
+	case *parser.SubqueryExpr:
+		rewriteClusterForACMMetric(n.Expr)
+	case *parser.ParenExpr:
+		rewriteClusterForACMMetric(n.Expr)
+	case *parser.UnaryExpr:
+		rewriteClusterForACMMetric(n.Expr)
+	case parser.Expressions:
+		for _, e := range n {
+			rewriteClusterForACMMetric(e)
+		}
+	}
+}
+
+func rewriteACMMatchers(vs *parser.VectorSelector) {
+	for _, m := range vs.LabelMatchers {
+		switch m.Name {
+		case "cluster":
+			m.Name = "name"
+		case "namespace":
+			// Force the hub namespace so a namespace-scoped user's injected
+			// spoke-namespace matcher does not zero out this hub-scraped metric.
+			m.Type = labels.MatchEqual
+			m.Value = acmLabelsHubNamespace
+		}
+	}
 }

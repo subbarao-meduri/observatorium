@@ -745,9 +745,13 @@ func main() {
 						metricsv1.WithQueryMiddleware(authorization.WithAuthorizers(authorizers, rbac.Read, "metrics")),
 						metricsv1.WithQueryMiddleware(metricsv1.WithEnforceTenancyOnQuery(cfg.metrics.tenantLabel, queryParamName)),
 						metricsv1.WithQueryMiddleware(metricsv1.WithEnforceAuthorizationLabels()),
+						// ACM: serve the synthetic acm_label_names metric from the managed-cluster
+						// label allowlist ConfigMap, short-circuiting before authz (label keys are
+						// user-agnostic). Lets Grafana bypass rbac-query-proxy for label dropdowns.
+						metricsv1.WithReadMiddleware(metricsv1.WithSyntheticManagedClusterLabels()),
 						metricsv1.WithReadMiddleware(authorization.WithAuthorizers(authorizers, rbac.Read, "metrics")),
 						metricsv1.WithReadMiddleware(metricsv1.WithEnforceTenancyOnQuery(cfg.metrics.tenantLabel, matchParamName)),
-						metricsv1.WithReadMiddleware(metricsv1.WithEnforceAuthorizationLabels()),
+						metricsv1.WithReadMiddleware(metricsv1.WithEnforceAuthorizationLabelsWithMatch()),
 						metricsv1.WithUIMiddleware(authorization.WithAuthorizers(authorizers, rbac.Read, "metrics")),
 						metricsv1.WithAlertmanagerAlertsReadMiddleware(
 							authorization.WithAuthorizers(authorizers, rbac.Read, "metrics"),
